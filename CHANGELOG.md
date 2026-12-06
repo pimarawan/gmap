@@ -19,6 +19,16 @@ New:
   ranks by them; the TUI shows them and `f` switches the ranking.
 - `gmap codeowners` writes a CODEOWNERS file from degree of authorship.
 
+Changed:
+
+- Someone with no recent commits is "inactive", not "gone", and gmap says
+  when they last committed instead of saying they left.
+- In narrow terminals the Hotspots list drops its trend and owner columns
+  before it cuts file names, and `review` puts each explanation under its
+  file instead of cutting it off.
+- `COLUMNS` and `CLICOLOR_FORCE` are honored when output goes to a pipe.
+- A count of zero lines prints as `0`, not `-0`.
+
 Fixed:
 
 - An error while reading a commit now names the commit.
