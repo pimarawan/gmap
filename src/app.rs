@@ -96,6 +96,7 @@ pub struct App {
 
     pub hot: List,
     pub hot_items: Vec<usize>,
+    pub hot_by: analysis::Rank,
     pub pairs: List,
     pub pair_items: Vec<usize>,
     pub across: bool,
@@ -138,6 +139,7 @@ impl App {
             map_hits: Vec::new(),
             hot: List::default(),
             hot_items: Vec::new(),
+            hot_by: analysis::Rank::Changes,
             pairs: List::default(),
             pair_items: Vec::new(),
             across: false,
@@ -201,13 +203,13 @@ impl App {
     }
 
     /// Rebuild the filtered lists after a new analysis or a new search.
-    fn refresh_lists(&mut self) {
+    pub(crate) fn refresh_lists(&mut self) {
         let q = self.query.to_lowercase();
         let hit = |s: &str| q.is_empty() || s.to_lowercase().contains(&q);
         let a = &self.a;
         let h = &self.h;
         let path = |i: usize| h.paths[a.files[i].path as usize].as_str();
-        self.hot_items = a.hotspots().into_iter().filter(|&i| hit(path(i))).collect();
+        self.hot_items = a.hotspots(self.hot_by).into_iter().filter(|&i| hit(path(i))).collect();
         let dir = |i: usize| path(i).rsplit_once('/').map_or("", |(d, _)| d);
         self.pair_items = (0..self.coupling.pairs.len())
             .filter(|&k| {
@@ -403,6 +405,19 @@ impl App {
             KeyCode::PageUp => list.step(-page, len),
             KeyCode::Home | KeyCode::Char('g') => list.sel = 0,
             KeyCode::End | KeyCode::Char('G') => list.sel = len.saturating_sub(1),
+            KeyCode::Char('f') if self.tab == Tab::Hotspots => {
+                self.hot_by = match self.hot_by {
+                    analysis::Rank::Changes => analysis::Rank::Fixes,
+                    analysis::Rank::Fixes => analysis::Rank::Changes,
+                };
+                self.hot = List::default();
+                self.refresh_lists();
+                self.say(if self.hot_by == analysis::Rank::Fixes {
+                    "ranked by bug fixes"
+                } else {
+                    "ranked by all changes"
+                });
+            }
             KeyCode::Char('x') if self.tab == Tab::Coupling => {
                 self.across = !self.across;
                 self.pairs = List::default();

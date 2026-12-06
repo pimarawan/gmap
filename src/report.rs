@@ -120,9 +120,10 @@ fn emit(out: &mut impl Write, v: serde_json::Value) -> io::Result<()> {
     writeln!(out)
 }
 
-pub fn hotspots(c: &Ctx, json: bool, out: &mut impl Write) -> io::Result<()> {
+pub fn hotspots(c: &Ctx, by: analysis::Rank, json: bool, out: &mut impl Write) -> io::Result<()> {
     let a = c.a;
-    let ranked = a.hotspots();
+    let ranked = a.hotspots(by);
+    let score = |f: &analysis::FileStat| if by == analysis::Rank::Fixes { f.fix_score } else { f.score };
     let shown = &ranked[..ranked.len().min(c.limit)];
     if json {
         let mut v = base_json(c);
@@ -132,9 +133,11 @@ pub fn hotspots(c: &Ctx, json: bool, out: &mut impl Write) -> io::Result<()> {
                 let f = &a.files[i];
                 json!({
                     "path": c.path(f.path),
-                    "score": (f.score * 100.0).round() / 100.0,
+                    "score": (score(f) * 100.0).round() / 100.0,
                     "changes": f.revs,
                     "weighted_changes": (f.weight * 100.0).round() / 100.0,
+                    "fixes": f.fixes,
+                    "fixes_last_year": f.recent_fixes,
                     "lines": f.lines,
                     "complexity": f.complexity,
                     "added": f.added,
@@ -150,14 +153,22 @@ pub fn hotspots(c: &Ctx, json: bool, out: &mut impl Write) -> io::Result<()> {
     }
     c.header(out)?;
     if shown.is_empty() {
-        return writeln!(out, "No file changed in this window.");
+        return writeln!(
+            out,
+            "{}",
+            if by == analysis::Rank::Fixes {
+                "No bug-fix commits in this window."
+            } else {
+                "No file changed in this window."
+            }
+        );
     }
-    let max = a.files[shown[0]].score.max(1e-9);
-    writeln!(out, "{}", c.dim("   #  score       changes  last 12 months  lines   owner               file"))?;
+    let max = score(&a.files[shown[0]]).max(1e-9);
+    writeln!(out, "{}", c.dim("   #  score       changes  fixes  last 12 months  lines   owner               file"))?;
     let mut any_gone = false;
     for (rank, &i) in shown.iter().enumerate() {
         let f = &a.files[i];
-        let t = f.score / max;
+        let t = score(f) / max;
         let trend = analysis::histogram(c.h, &f.commits, a.now - YEAR, a.now, 12);
         let owner = match f.owners.first() {
             Some(&p) if c.gone(p) => {
@@ -169,14 +180,19 @@ pub fn hotspots(c: &Ctx, json: bool, out: &mut impl Write) -> io::Result<()> {
         };
         writeln!(
             out,
-            "{:>4}  {}  {:>7}  {}  {:>6}   {}  {}",
+            "{:>4}  {}  {:>7}  {}  {}  {:>6}   {}  {}",
             rank + 1,
             c.fg(paint::heat(t), &paint::bar(t, 10)),
             paint::thousands(f.revs as u64),
+            if f.fixes == 0 {
+                c.dim(&format!("{:>5}", "·"))
+            } else {
+                format!("{:>5}", paint::thousands(f.fixes as u64))
+            },
             c.fg((120, 170, 255), &format!("{:<14}", paint::spark(&trend))),
             paint::thousands(f.lines as u64),
             owner,
-            paint::tail(c.path(f.path), c.rest(73)),
+            paint::tail(c.path(f.path), c.rest(80)),
         )?;
     }
     writeln!(out)?;
@@ -184,7 +200,8 @@ pub fn hotspots(c: &Ctx, json: bool, out: &mut impl Write) -> io::Result<()> {
         out,
         "{}",
         c.dim(&format!(
-            "score = changes, each halved for every {} of age, x ln(1 + indentation complexity)",
+            "score = {}, each halved for every {} of age, x ln(1 + indentation complexity)",
+            if by == analysis::Rank::Fixes { "bug-fix commits" } else { "changes" },
             time::span(c.s.half_life)
         ))
     )?;
@@ -333,7 +350,7 @@ pub fn owners(c: &Ctx, json: bool, out: &mut impl Write) -> io::Result<()> {
             ago,
             paint::head(&person.name, c.rest(52)),
         );
-        writeln!(out, "{}", if p.active { line } else { c.dim(&format!("{line}  (gone)")) })?;
+        writeln!(out, "{}", if p.active { line } else { c.dim(&format!("{line}  (inactive)")) })?;
     }
     if !orphans.is_empty() {
         writeln!(out)?;
@@ -596,8 +613,8 @@ pub fn churn(c: &Ctx, depth: Option<usize>, json: bool, out: &mut impl Write) ->
         writeln!(
             out,
             "  {}  {}  {:>7}  {:>7}  {}",
-            c.fg((90, 200, 120), &format!("{:>8}", format!("+{}", paint::short(r.added)))),
-            c.fg((235, 100, 100), &format!("{:>8}", format!("-{}", paint::short(r.deleted)))),
+            c.fg((90, 200, 120), &format!("{:>8}", paint::delta('+', r.added))),
+            c.fg((235, 100, 100), &format!("{:>8}", paint::delta('-', r.deleted))),
             paint::thousands(r.commits as u64),
             r.authors.len(),
             paint::tail(p, c.rest(42)),

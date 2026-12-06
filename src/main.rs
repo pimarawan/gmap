@@ -1,10 +1,12 @@
 mod analysis;
 mod app;
 mod cache;
+mod codeowners;
 mod filter;
 mod history;
 mod paint;
 mod report;
+mod review;
 mod time;
 mod treemap;
 mod ui;
@@ -70,7 +72,45 @@ struct Opts {
 #[derive(Subcommand)]
 enum Command {
     /// Files that are complicated and keep changing
-    Hotspots(List),
+    Hotspots {
+        #[command(flatten)]
+        list: List,
+        /// Count every change, or only bug fixes
+        #[arg(long, value_enum, default_value_t)]
+        by: analysis::Rank,
+    },
+    /// Check a change before it lands: what it probably forgot, who should review it, how risky it is
+    ///
+    /// With no argument, reviews the commits on this branch since it left the
+    /// default branch. BASE reviews BASE..HEAD; A..B reviews that range.
+    Review {
+        /// Base to compare with, or a range A..B
+        base: Option<String>,
+        /// Review the staged changes instead, as a pre-commit hook would
+        #[arg(long, conflicts_with = "base")]
+        staged: bool,
+        /// Print Markdown, for a pull request comment
+        #[arg(long, conflicts_with = "json")]
+        markdown: bool,
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+        /// In Markdown, @-mention suggested reviewers (this notifies them)
+        #[arg(long)]
+        mention: bool,
+        /// Instead of reviewing, measure how well "probably missing" works on this
+        /// repository: learn from the older 80% of history, test on the newest 20%
+        #[arg(long, conflicts_with_all = ["base", "staged"])]
+        backtest: bool,
+    },
+    /// Write a CODEOWNERS file from who actually knows the code
+    Codeowners {
+        /// Only files under this path
+        path: Option<String>,
+        /// How many folder levels deep to write rules
+        #[arg(long, value_name = "N", default_value_t = 2)]
+        depth: usize,
+    },
     /// Files that change in the same commits
     Coupling {
         #[command(flatten)]
@@ -145,10 +185,18 @@ fn run(cli: Cli) -> Result<()> {
     if cli.command.is_none() && !std::io::stdout().is_terminal() {
         anyhow::bail!("the map needs a terminal; try `gmap hotspots` for text output");
     }
+    // A review reads history only up to where the change starts.
+    let change = match &cli.command {
+        Some(Command::Review { base, staged, backtest: false, .. }) => {
+            let target = if *staged { review::Target::Staged } else { review::Target::Range(base.clone()) };
+            Some(review::read_change(&dir, &target)?)
+        }
+        _ => None,
+    };
     let h = history::load(
         &dir,
         &history::LoadOptions {
-            rev: o.rev.clone(),
+            rev: change.as_ref().map(|c| c.base.to_string()).or_else(|| o.rev.clone()),
             cache: !o.no_cache,
             progress: true,
             threads: o.threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get())),
@@ -159,7 +207,9 @@ fn run(cli: Cli) -> Result<()> {
     }
     let now = h.now();
     let path = match &cli.command {
-        Some(Command::Hotspots(l) | Command::Owners(l)) => l.path.clone(),
+        Some(Command::Hotspots { list: l, .. } | Command::Owners(l)) => l.path.clone(),
+        Some(Command::Codeowners { path, .. }) => path.clone(),
+        Some(Command::Review { .. }) => None,
         Some(Command::Coupling { list, .. } | Command::Churn { list, .. }) => list.path.clone(),
         Some(Command::Activity(j)) => j.path.clone(),
         Some(Command::Export { path }) => path.clone(),
@@ -189,12 +239,35 @@ fn run(cli: Cli) -> Result<()> {
     let a = analysis::analyze(&h, &filter, &settings);
     let stdout = std::io::stdout();
     let tty = stdout.is_terminal();
-    let width = if tty { crossterm::terminal::size().map_or(100, |s| s.0 as usize) } else { usize::MAX };
-    let color = tty && std::env::var_os("NO_COLOR").is_none();
+    // COLUMNS and CLICOLOR_FORCE are the usual ways to ask for terminal output through a pipe.
+    let columns = std::env::var("COLUMNS").ok().and_then(|c| c.parse().ok());
+    let width =
+        if tty { crossterm::terminal::size().map_or(100, |s| s.0 as usize) } else { columns.unwrap_or(usize::MAX) };
+    let forced = std::env::var_os("CLICOLOR_FORCE").is_some_and(|v| v != "0");
+    let color = (tty || forced) && std::env::var_os("NO_COLOR").is_none();
     let mut out = std::io::BufWriter::new(stdout.lock());
     let ctx = |limit| report::Ctx { h: &h, a: &a, filter: &filter, s: &settings, color, width, limit };
     match command {
-        Command::Hotspots(l) => report::hotspots(&ctx(l.limit), l.json, &mut out)?,
+        Command::Hotspots { list, by } => report::hotspots(&ctx(list.limit), by, list.json, &mut out)?,
+        Command::Review { backtest: true, .. } => {
+            review::backtest_text(&review::backtest(&h, &filter, &settings, 0.2), &mut out)?
+        }
+        Command::Review { markdown, json, mention, .. } => {
+            let change = change.expect("read above");
+            let cp = analysis::coupling(&h, &a, settings.max_changeset, 3);
+            let r = review::review(&h, &a, &cp, &change, &filter, &settings);
+            if json {
+                review::json(&r, &mut out)?
+            } else if markdown {
+                review::markdown(&r, mention, &mut out)?
+            } else {
+                review::text(&r, color, width, &mut out)?
+            }
+        }
+        Command::Codeowners { depth, .. } => {
+            let tree = treemap::Tree::build(&h, &a);
+            codeowners::write(&h, &a, &tree, depth, &mut out)?
+        }
         Command::Coupling { list, across, max_files, min_shared } => {
             let cp = analysis::coupling(&h, &a, max_files, min_shared.max(2));
             report::coupling(&ctx(list.limit), &cp, across, list.json, &mut out)?

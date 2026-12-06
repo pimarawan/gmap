@@ -3,6 +3,15 @@ use crate::history::History;
 use crate::time::DAY;
 use std::collections::HashMap;
 
+#[derive(Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum Rank {
+    /// Every change counts.
+    #[default]
+    Changes,
+    /// Only changes that fix bugs count.
+    Fixes,
+}
+
 pub struct Settings {
     pub since: Option<i64>,
     pub until: Option<i64>,
@@ -28,6 +37,14 @@ pub struct FileStat {
     pub revs: u32,
     /// Changes, each weighted by 2^(-age / half-life).
     pub weight: f64,
+    /// Commits that changed the file and say they fix a bug.
+    pub fixes: u32,
+    /// Of those, the ones in the year before the newest commit.
+    pub recent_fixes: u32,
+    /// Fixes, weighted by age like `weight`. Rahman et al., "BugCache for
+    /// inspections" (FSE 2011), found recent fix counts predict defects about
+    /// as well as anything more elaborate; it is what Google tried in 2011.
+    pub fix_weight: f64,
     pub added: u64,
     pub deleted: u64,
     pub first: i64,
@@ -40,6 +57,7 @@ pub struct FileStat {
     /// Indices into `History::commits`, newest first.
     pub commits: Vec<u32>,
     pub score: f64,
+    pub fix_score: f64,
 }
 
 pub struct PersonStat {
@@ -83,12 +101,15 @@ impl Analysis {
         }
     }
 
-    /// Files by hotspot score, highest first. Files that never changed are left out.
-    pub fn hotspots(&self) -> Vec<usize> {
-        let mut v: Vec<usize> = (0..self.files.len()).filter(|&i| self.files[i].revs > 0).collect();
-        v.sort_by(|&a, &b| {
-            self.files[b].score.total_cmp(&self.files[a].score).then(self.files[b].revs.cmp(&self.files[a].revs))
-        });
+    /// Files by hotspot score, highest first. Files with nothing to rank them
+    /// by are left out.
+    pub fn hotspots(&self, by: Rank) -> Vec<usize> {
+        let key = |i: usize| match by {
+            Rank::Changes => (self.files[i].score, self.files[i].revs),
+            Rank::Fixes => (self.files[i].fix_score, self.files[i].fixes),
+        };
+        let mut v: Vec<usize> = (0..self.files.len()).filter(|&i| key(i).1 > 0).collect();
+        v.sort_by(|&a, &b| key(b).0.total_cmp(&key(a).0).then(key(b).1.cmp(&key(a).1)));
         v
     }
 }
@@ -116,6 +137,9 @@ pub fn analyze(h: &History, filter: &PathFilter, s: &Settings) -> Analysis {
             complexity: f.complexity,
             revs: 0,
             weight: 0.0,
+            fixes: 0,
+            recent_fixes: 0,
+            fix_weight: 0.0,
             added: 0,
             deleted: 0,
             first: i64::MAX,
@@ -125,6 +149,7 @@ pub fn analyze(h: &History, filter: &PathFilter, s: &Settings) -> Analysis {
             owners: Vec::new(),
             commits: Vec::new(),
             score: 0.0,
+            fix_score: 0.0,
         });
     }
 
@@ -188,6 +213,13 @@ pub fn analyze(h: &History, filter: &PathFilter, s: &Settings) -> Analysis {
             }
             f.revs += 1;
             f.weight += w;
+            if c.fix {
+                f.fixes += 1;
+                f.fix_weight += w;
+                if now - c.time <= crate::time::YEAR {
+                    f.recent_fixes += 1;
+                }
+            }
             f.added += ch.added as u64;
             f.deleted += ch.deleted as u64;
             f.first = f.first.min(c.time);
@@ -201,6 +233,7 @@ pub fn analyze(h: &History, filter: &PathFilter, s: &Settings) -> Analysis {
 
     for (f, counts) in files.iter_mut().zip(counts) {
         f.score = f.weight * (1.0 + f.complexity as f64).ln();
+        f.fix_score = f.fix_weight * (1.0 + f.complexity as f64).ln();
         f.authors = counts.into_iter().collect();
         f.authors.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         f.owners = owners(f);
@@ -229,8 +262,8 @@ pub fn under(path: &str, prefix: &str) -> bool {
     p.is_empty() || path == p || (path.starts_with(p) && path.as_bytes().get(p.len()) == Some(&b'/'))
 }
 
-/// Degree of authorship, Fritz et al. (2014), with the weights Avelino et al.
-/// fitted on 120 GitHub projects:
+/// Degree of authorship, with the weights Fritz et al. measured with real
+/// developers ("Degree-of-knowledge", TOSEM 2014), as Avelino et al. use it:
 ///
 ///   DOA = 3.293 + 1.098 FA + 0.164 DL - 0.321 ln(1 + AC)
 ///

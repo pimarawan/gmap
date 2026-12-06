@@ -24,6 +24,8 @@ pub struct Commit {
     pub summary: String,
     /// Listed in `.git-blame-ignore-revs`.
     pub ignored: bool,
+    /// The summary says it fixes a bug.
+    pub fix: bool,
     /// The parent was missing (shallow clone), so the changes are unknown.
     pub partial: bool,
     changes: Range<u32>,
@@ -63,11 +65,27 @@ pub struct History {
     pub attributes: Vec<(String, String)>,
     /// Commits whose parent could not be read.
     pub partial: usize,
+    path_ids: HashMap<String, u32>,
+    people_by_key: HashMap<String, u32>,
+    mailmap: gix::mailmap::Snapshot,
 }
 
 impl History {
     pub fn changes(&self, c: &Commit) -> &[Change] {
         &self.changes[c.changes.start as usize..c.changes.end as usize]
+    }
+
+    /// The id of a path as it is at the tip.
+    pub fn path_id(&self, path: &str) -> Option<u32> {
+        self.path_ids.get(path).copied()
+    }
+
+    /// Who this name and email belong to, by the same rules as the history:
+    /// .mailmap first, then the email, then an identifying full name.
+    pub fn find_person(&self, name: &str, email: &str) -> Option<u32> {
+        let (name, email) = resolve(&self.mailmap, name, email);
+        let by_name = || identifying(&name).then(|| self.people_by_key.get(&name.to_lowercase())).flatten();
+        self.people_by_key.get(&format!("<{}>", email.to_lowercase())).or_else(by_name).copied()
     }
 
     /// Time of the newest commit. Analyses measure age from here, not from the
@@ -109,8 +127,9 @@ pub fn load(dir: &Path, opt: &LoadOptions) -> Result<History> {
     let mut ids = Vec::new();
     let walk = repo.rev_walk([tip]).sorting(gix::revision::walk::Sorting::ByCommitTime(Default::default())).all()?;
     for info in walk {
-        let Ok(info) = info else { break }; // a shallow clone ends here
-                                            // Merges are skipped: their changes are already in the commits they merge.
+        // A shallow clone ends early. Merges are skipped: their changes are
+        // already in the commits they merge.
+        let Ok(info) = info else { break };
         if info.parent_ids.len() <= 1 {
             ids.push(info.id);
         }
@@ -226,6 +245,7 @@ pub fn load(dir: &Path, opt: &LoadOptions) -> Result<History> {
             author,
             summary: raw.summary.clone(),
             ignored: ignore_revs.iter().any(|r| hex.starts_with(r.as_str())),
+            fix: filter::is_fix(&raw.summary),
             partial: raw.partial,
             changes: start..changes.len() as u32,
         });
@@ -249,6 +269,9 @@ pub fn load(dir: &Path, opt: &LoadOptions) -> Result<History> {
         head,
         attributes,
         partial,
+        path_ids: b.ids,
+        people_by_key,
+        mailmap,
     })
 }
 
@@ -327,13 +350,14 @@ impl Differ {
         let summary = c.message().summary().to_str_lossy().into_owned();
         let name = author.name.to_str_lossy().into_owned();
         let email = author.email.to_str_lossy().into_owned();
-        let tree = self.repo.find_tree(c.tree())?;
+        let tree = c.tree();
         let parent = c.parents().next();
         drop(c);
+        drop(commit);
 
         let old = match parent {
-            None => Some(self.repo.empty_tree()),
-            Some(p) => self.repo.find_commit(p).ok().and_then(|p| p.tree().ok()),
+            None => Some(ObjectId::empty_tree(tree.kind())),
+            Some(p) => self.repo.find_commit(p).ok().and_then(|p| p.tree_id().ok()).map(|t| t.detach()),
         };
         let mut out = RawCommit {
             time: time.seconds,
@@ -344,8 +368,15 @@ impl Differ {
             partial: old.is_none(),
             changes: Vec::new(),
         };
-        let Some(old) = old else { return Ok(out) };
+        if let Some(old) = old {
+            out.changes = self.trees(old, tree)?;
+        }
+        Ok(out)
+    }
 
+    fn trees(&mut self, old: ObjectId, new: ObjectId) -> Result<Vec<RawChange>> {
+        let old = self.repo.find_tree(old)?;
+        let tree = self.repo.find_tree(new)?;
         self.found.clear();
         let found = &mut self.found;
         gix::diff::tree_with_rewrites(
@@ -365,6 +396,7 @@ impl Differ {
         )?;
 
         use gix::diff::tree_with_rewrites::Change as C;
+        let mut out = Vec::new();
         for ch in std::mem::take(&mut self.found) {
             // Only blobs are files. Submodules are commits of another repository
             // and symlinks hold a path, so both are skipped.
@@ -394,7 +426,7 @@ impl Differ {
                 }
                 _ => continue,
             };
-            out.changes.push(raw);
+            out.push(raw);
         }
         Ok(out)
     }
@@ -429,6 +461,11 @@ impl Differ {
             binary,
         })
     }
+}
+
+/// What changed between two trees, the same way a commit's changes are read.
+pub fn diff_trees(repo: &gix::Repository, old: ObjectId, new: ObjectId) -> Result<Vec<RawChange>> {
+    Differ::new(repo.clone())?.trees(old, new)
 }
 
 /// Lines added and removed, by the histogram algorithm git uses for `--histogram`.

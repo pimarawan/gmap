@@ -150,6 +150,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             Tab::Hotspots => &[
                 ("↑↓", "move"),
                 ("enter", "on map"),
+                ("f", "rank by fixes"),
                 ("/", "filter"),
                 ("w", "window"),
                 ("a", "all files"),
@@ -405,42 +406,75 @@ fn owner_span(app: &App, f: &FileStat, w: usize) -> Span<'static> {
 
 fn draw_hotspots(f: &mut Frame, app: &mut App, area: Rect) {
     let len = app.hot_items.len();
+    let fixes = app.hot_by == analysis::Rank::Fixes;
     let mut list = app.hot;
     let (rows, height) = visible(&mut list, len, area, 2);
     app.hot = list;
     app.page = height;
-    let mut lines = vec![
-        Line::from(dim("    #  score     changes  last 12 months   lines  owner             file")),
-        Line::from(""),
-    ];
-    if len == 0 {
-        lines.push(Line::from(dim("    no file changed in this window")));
+
+    // The file name matters most. When the list is narrow, the trend goes
+    // first and then the owner, before the path is cut.
+    const FIXED: usize = 46; // rank, score, changes, fixes, lines
+    const TREND: usize = 16;
+    const OWNER: usize = 18;
+    const PATH: usize = 30;
+    let w = area.width as usize;
+    let show_trend = w >= FIXED + TREND + OWNER + PATH;
+    let show_owner = w >= FIXED + OWNER + PATH;
+    let used = FIXED + if show_trend { TREND } else { 0 } + if show_owner { OWNER } else { 0 };
+
+    let mut header = String::from("    #  score     changes  fixes  ");
+    if show_trend {
+        header.push_str("last 12 months  ");
     }
-    let max = app.hot_items.first().map_or(1.0, |&i| app.a.files[i].score.max(1e-9));
+    header.push_str(" lines  ");
+    if show_owner {
+        header.push_str("owner             ");
+    }
+    header.push_str("file");
+    if fixes {
+        header.push_str("    ranked by bug fixes");
+    }
+    let mut lines = vec![Line::from(dim(header)), Line::from("")];
+    if len == 0 {
+        lines.push(Line::from(dim(if fixes {
+            "    no bug-fix commits in this window"
+        } else {
+            "    no file changed in this window"
+        })));
+    }
+    let score = |f: &FileStat| if fixes { f.fix_score } else { f.score };
+    let max = app.hot_items.first().map_or(1.0, |&i| score(&app.a.files[i]).max(1e-9));
     let a = &app.a;
     for k in rows {
         let i = app.hot_items[k];
         let file = &a.files[i];
-        let t = file.score / max;
-        let trend = analysis::histogram(&app.h, &file.commits, a.now - YEAR, a.now, 12);
+        let t = score(file) / max;
         let sel = k == app.hot.sel;
         let path = &app.h.paths[file.path as usize];
-        let used = 69;
-        let path_w = (area.width as usize).saturating_sub(used).max(8);
-        let (dir, name) = split_path(&paint::tail(path, path_w));
-        let line = Line::from(vec![
+        let (dir, name) = split_path(&paint::tail(path, w.saturating_sub(used).max(8)));
+        let mut spans = vec![
             dim(format!("{:>5}  ", k + 1)),
             Span::styled(paint::bar(t, 8), st(rgb(heat(t)))),
             txt(format!("  {:>6}  ", paint::thousands(file.revs as u64))),
-            Span::styled(format!("{:<14}", paint::spark(&trend)), st(BLUE)),
-            txt(format!("  {:>6}  ", paint::short(file.lines as u64))),
-            owner_span(app, file, 16),
-            Span::raw("  "),
-            dim(dir),
-            if sel { bold(name) } else { txt(name) },
-        ])
-        .style(row_style(sel));
-        lines.push(line);
+            if file.fixes == 0 {
+                Span::styled(format!("{:>5}  ", "·"), st(FAINT))
+            } else {
+                Span::styled(format!("{:>5}  ", paint::thousands(file.fixes as u64)), st(RED))
+            },
+        ];
+        if show_trend {
+            let trend = analysis::histogram(&app.h, &file.commits, a.now - YEAR, a.now, 12);
+            spans.push(Span::styled(format!("{:<14}  ", paint::spark(&trend)), st(BLUE)));
+        }
+        spans.push(txt(format!("{:>6}  ", paint::short(file.lines as u64))));
+        if show_owner {
+            spans.push(owner_span(app, file, 16));
+            spans.push(Span::raw("  "));
+        }
+        spans.push(dim(dir));
+        spans.push(if sel { bold(name) } else { txt(name) });
+        lines.push(Line::from(spans).style(row_style(sel)));
     }
     f.render_widget(Paragraph::new(lines), area);
 }
@@ -578,8 +612,8 @@ fn draw_people(f: &mut Frame, app: &mut App, area: Rect) {
             };
             let mut spans = vec![
                 txt(format!("  {:>7}  {:>7}  ", paint::thousands(p.owns as u64), paint::thousands(p.commits as u64))),
-                Span::styled(format!("{:>8}", format!("+{}", paint::short(p.added))), st(GREEN)),
-                Span::styled(format!("{:>10}", format!("-{}", paint::short(p.deleted))), st(RED)),
+                Span::styled(format!("{:>8}", paint::delta('+', p.added)), st(GREEN)),
+                Span::styled(format!("{:>10}", paint::delta('-', p.deleted)), st(RED)),
                 dim(format!("  {:<15}  ", ago(app.a.now, p.last))),
                 Span::styled(who.name.clone(), name_style),
             ];
@@ -587,7 +621,7 @@ fn draw_people(f: &mut Frame, app: &mut App, area: Rect) {
                 spans.push(Span::styled("  key", st(ACCENT)));
             }
             if !p.active {
-                spans.push(dim("  gone"));
+                spans.push(dim("  inactive"));
             }
             lines.push(Line::from(spans).style(row_style(sel)));
         }
@@ -767,7 +801,9 @@ fn path_title(path: &str, w: usize) -> Vec<Line<'static>> {
 fn person_name(app: &App, p: u32) -> Span<'static> {
     let name = app.h.people[p as usize].name.clone();
     match app.a.person(p) {
-        Some(s) if !s.active => Span::styled(format!("{name}  (left {} ago)", time::span(app.a.now - s.last)), st(DIM)),
+        Some(s) if !s.active => {
+            Span::styled(format!("{name}  (last commit {} ago)", time::span(app.a.now - s.last)), st(DIM))
+        }
         _ => txt(name),
     }
 }
@@ -787,11 +823,18 @@ fn file_panel(app: &App, i: usize, w: usize) -> Vec<Line<'static>> {
         v.push(Line::from(vec![
             txt(paint::thousands(file.revs as u64)),
             dim(if file.revs == 1 { " change   " } else { " changes   " }),
-            Span::styled(format!("+{}", paint::short(file.added)), st(GREEN)),
+            Span::styled(paint::delta('+', file.added), st(GREEN)),
             Span::raw(" "),
-            Span::styled(format!("-{}", paint::short(file.deleted)), st(RED)),
+            Span::styled(paint::delta('-', file.deleted), st(RED)),
         ]));
         v.push(Line::from(dim(format!("first {}   last {}", time::date(file.first), ago(a.now, file.last)))));
+        if file.fixes > 0 {
+            v.push(Line::from(vec![
+                Span::styled(paint::thousands(file.fixes as u64), st(RED)),
+                dim(if file.fixes == 1 { " bug fix" } else { " bug fixes" }),
+                dim(format!(", {} in the last year", file.recent_fixes)),
+            ]));
+        }
     }
     if let Some(c) = file.creator {
         v.push(Line::from(vec![dim("created by "), person_name(app, c)]));
@@ -1007,9 +1050,9 @@ fn person_panel(app: &App, i: usize, w: usize) -> Vec<Line<'static>> {
         Line::from(vec![
             txt(paint::thousands(p.commits as u64)),
             dim(" commits   "),
-            Span::styled(format!("+{}", paint::short(p.added)), st(GREEN)),
+            Span::styled(paint::delta('+', p.added), st(GREEN)),
             Span::raw(" "),
-            Span::styled(format!("-{}", paint::short(p.deleted)), st(RED)),
+            Span::styled(paint::delta('-', p.deleted), st(RED)),
         ]),
         Line::from(dim(format!("first {}   last {}", time::date(p.first), ago(a.now, p.last)))),
         Line::from(if p.active {
@@ -1106,6 +1149,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         k("/", "filter lists; on the map, jump to a file"),
         k("w  W", "time window: all, 2y, 1y, 6m, 3m, 1m"),
         k("a", "source code only, or every file"),
+        k("f", "hotspots: rank by bug fixes instead of all changes"),
         k("x", "coupling: only pairs in different folders"),
         k("o", "people: files nobody active knows"),
         k("e", "open the file in $VISUAL or $EDITOR"),
@@ -1310,15 +1354,17 @@ mod snapshots {
         let f = |d| crate::filter::PathFilter::new(d, &[], &h.attributes).unwrap();
         let filters = [f(true), f(false)];
         let mut app = App::new(h, filters, s);
-        let (w, hgt) = (std::env::var("GMAP_W").ok().and_then(|v| v.parse().ok()).unwrap_or(160), 46);
+        let size = |k: &str, d: u16| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let (w, hgt) = (size("GMAP_W", 160), size("GMAP_H", 46));
         let mut term = Terminal::new(TestBackend::new(w, hgt)).unwrap();
         let mut page = String::from(
             "<!doctype html><meta charset=utf-8><body style=\"background:#0b0b0e;margin:0;padding:16px\">",
         );
-        let views: [(&str, Tab, bool); 7] = [
+        let views: [(&str, Tab, bool); 8] = [
             ("map", Tab::Map, false),
             ("map, one folder down", Tab::Map, true),
             ("hotspots", Tab::Hotspots, false),
+            ("hotspots by fixes", Tab::Hotspots, false),
             ("coupling", Tab::Coupling, false),
             ("people", Tab::People, false),
             ("activity", Tab::Activity, false),
@@ -1327,6 +1373,12 @@ mod snapshots {
         for (name, tab, deeper) in views {
             app.tab = tab;
             app.help = name == "help";
+            let by =
+                if name == "hotspots by fixes" { crate::analysis::Rank::Fixes } else { crate::analysis::Rank::Changes };
+            if app.hot_by != by {
+                app.hot_by = by;
+                app.refresh_lists();
+            }
             if deeper {
                 app.map_sel = 0;
                 if let Some(c) = app.selected_node() {

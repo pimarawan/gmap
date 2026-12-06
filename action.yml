@@ -1,0 +1,101 @@
+name: gmap review
+description: Comment on pull requests with what git history knows about the change, who should review it, and how risky it is.
+branding:
+  icon: map
+  color: orange
+
+inputs:
+  base:
+    description: Branch or commit to compare with. Defaults to the pull request's base.
+    default: ""
+  version:
+    description: gmap release to use, like v0.6.0.
+    default: latest
+  gmap:
+    description: Path to a gmap binary to use instead of downloading a release.
+    default: ""
+  mention:
+    description: "@-mention the suggested reviewers. This notifies them."
+    default: "false"
+  comment:
+    description: Post the review on the pull request. It always goes to the job summary.
+    default: "true"
+  token:
+    description: Token for downloading gmap and commenting.
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install gmap
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        VERSION: ${{ inputs.version }}
+        GMAP: ${{ inputs.gmap }}
+      run: |
+        set -euo pipefail
+        if [ -n "$GMAP" ]; then
+          echo "GMAP_BIN=$(realpath "$GMAP")" >> "$GITHUB_ENV"
+          exit 0
+        fi
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64) target=x86_64-unknown-linux-musl ;;
+          Linux-ARM64) target=aarch64-unknown-linux-musl ;;
+          macOS-ARM64) target=aarch64-apple-darwin ;;
+          macOS-X64) target=x86_64-apple-darwin ;;
+          Windows-X64) target=x86_64-pc-windows-msvc ;;
+          *) echo "::error::gmap has no release for $RUNNER_OS $RUNNER_ARCH"; exit 1 ;;
+        esac
+        tag="$VERSION"
+        if [ "$tag" = latest ]; then
+          tag=$(gh release view -R pimarawan/gmap --json tagName -q .tagName)
+        fi
+        dir="$RUNNER_TEMP/gmap"
+        mkdir -p "$dir"
+        cd "$dir"
+        gh release download "$tag" -R pimarawan/gmap -p "gmap-$tag-$target.*" --clobber
+        if command -v sha256sum > /dev/null; then sha256sum -c ./*.sha256; else shasum -a 256 -c ./*.sha256; fi
+        if [ -f "gmap-$tag-$target.zip" ]; then unzip -oq "gmap-$tag-$target.zip"; else tar xzf "gmap-$tag-$target.tar.gz"; fi
+        bin="$dir/gmap-$tag-$target/gmap"
+        [ -f "$bin.exe" ] && bin="$bin.exe"
+        echo "GMAP_BIN=$bin" >> "$GITHUB_ENV"
+
+    - name: Review
+      shell: bash
+      env:
+        BASE: ${{ inputs.base || github.event.pull_request.base.sha }}
+        MENTION: ${{ inputs.mention }}
+      run: |
+        set -euo pipefail
+        if [ -z "$BASE" ]; then
+          echo "::error::no base to compare with: run this on pull_request, or set the base input"
+          exit 1
+        fi
+        # gmap reads history, and actions/checkout fetches one commit by default.
+        if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
+          git fetch --quiet --unshallow
+        fi
+        args=(review "$BASE" --markdown)
+        if [ "$MENTION" = true ]; then args+=(--mention); fi
+        "$GMAP_BIN" "${args[@]}" > "$RUNNER_TEMP/gmap-review.md"
+        cat "$RUNNER_TEMP/gmap-review.md" >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Comment
+      if: inputs.comment == 'true' && github.event.pull_request.number
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        PR: ${{ github.event.pull_request.number }}
+        REPO: ${{ github.repository }}
+      run: |
+        set -uo pipefail
+        body="$RUNNER_TEMP/gmap-review.md"
+        # One comment per pull request, updated on every push.
+        id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
+          --jq '.[] | select(.body | startswith("<!-- gmap-review -->")) | .id' | head -n1)
+        if [ -n "$id" ]; then
+          gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@"$body" > /dev/null
+        else
+          gh api "repos/$REPO/issues/$PR/comments" -F body=@"$body" > /dev/null
+        fi || echo "::warning::could not comment (pull requests from forks get a read-only token); the review is in the job summary"

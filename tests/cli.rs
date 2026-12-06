@@ -464,3 +464,167 @@ fn friendly_errors() {
     assert!(!ok);
     assert!(err.contains("gmap hotspots"), "{err}");
 }
+
+/// main with parser.c and lexer.c changing together six times, util.c alone.
+fn grammar_repo() -> Repo {
+    let mut r = Repo::new();
+    r.write("parser.c", &code(2, "0"));
+    r.write("lexer.c", &code(2, "0"));
+    r.write("util.c", &code(2, "0"));
+    r.commit(BOB, "start");
+    for i in 1..=6 {
+        r.write("parser.c", &code(2 + i, "p"));
+        r.write("lexer.c", &code(2 + i, "l"));
+        r.commit(BOB, "grammar");
+        for j in 0..3 {
+            r.write("util.c", &code(2 + i * 3 + j, "u"));
+            r.commit(CY, "util");
+        }
+    }
+    r
+}
+
+fn companions(v: &Value) -> Vec<String> {
+    v["usually_changes_with_these"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["path"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn review_names_what_usually_changes_along() {
+    let mut r = grammar_repo();
+    r.git(&["checkout", "-q", "-b", "feature"]);
+    r.write("parser.c", &code(20, "new rule"));
+    r.commit(ADA, "add a rule");
+    let v = r.json(&["review"]);
+    assert_eq!(v["files"], 1);
+    assert_eq!(v["commits"], 1);
+    assert_eq!(companions(&v), vec!["lexer.c"]);
+    let reviewers: Vec<&str> = v["reviewers"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
+    assert_eq!(reviewers, vec!["Bob Stone"]);
+    assert!(v["signals"].as_array().unwrap().contains(&Value::from("co-change")));
+    assert!(v["signals"].as_array().unwrap().contains(&Value::from("unfamiliar")) || v["newcomer"] == true);
+
+    // Changing both is what history expects.
+    r.write("lexer.c", &code(20, "new token"));
+    r.commit(ADA, "and the token");
+    let v = r.json(&["review", "main"]);
+    assert!(companions(&v).is_empty(), "{v}");
+}
+
+#[test]
+fn review_of_staged_changes() {
+    let r = grammar_repo();
+    r.write("parser.c", &code(30, "staged"));
+    r.git(&["add", "parser.c"]);
+    r.write("lexer.c", &code(30, "not staged"));
+    let v = r.json(&["review", "--staged"]);
+    assert_eq!(v["label"], "staged changes");
+    assert_eq!(v["files"], 1);
+    assert_eq!(companions(&v), vec!["lexer.c"]);
+
+    r.git(&["reset", "-q"]);
+    let (ok, out, err) = r.run(&["review", "--staged"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("Nothing is staged."), "{out}");
+}
+
+#[test]
+fn review_says_when_only_the_author_knows() {
+    let mut r = Repo::new();
+    r.write("a.rs", &code(3, "a"));
+    r.commit(ADA, "a");
+    r.write("a.rs", &code(4, "a"));
+    r.commit(ADA, "more a");
+    let (ok, out, err) = r.run(&["review", "HEAD~1"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("Only the authors of this change know these files well."), "{out}");
+    assert!(out.contains("Smaller than most past commits.") || out.contains("Larger than"), "{out}");
+}
+
+#[test]
+fn review_markdown_is_a_findable_comment() {
+    let mut r = grammar_repo();
+    r.git(&["checkout", "-q", "-b", "feature"]);
+    r.write("parser.c", &code(20, "x"));
+    r.commit(ADA, "x");
+    let (ok, out, err) = r.run(&["review", "--markdown"]);
+    assert!(ok, "{err}");
+    assert!(out.starts_with("<!-- gmap-review -->\n"));
+    assert!(out.contains("`lexer.c` changed in 6 of the 6 commits that changed `parser.c`"), "{out}");
+    assert!(!out.contains('@'), "no mentions unless asked: {out}");
+}
+
+#[test]
+fn review_of_a_sweeping_change_does_not_guess() {
+    let mut r = grammar_repo();
+    r.git(&["checkout", "-q", "-b", "sweep"]);
+    r.write("parser.c", &code(9, "s"));
+    for i in 0..16 {
+        r.write(&format!("gen/f{i}.c"), &code(2, "g"));
+    }
+    r.commit(ADA, "everything at once");
+    let v = r.json(&["review"]);
+    assert!(companions(&v).is_empty());
+}
+
+#[test]
+fn review_needs_something_to_review() {
+    let r = grammar_repo();
+    let (ok, _, err) = r.run(&["review"]);
+    assert!(!ok);
+    assert!(err.contains("nothing to review"), "{err}");
+    let (ok, _, err) = r.run(&["review", "main"]);
+    assert!(!ok);
+    assert!(err.contains("nothing to review"), "{err}");
+}
+
+#[test]
+fn codeowners_follow_knowledge() {
+    let mut r = Repo::new();
+    // Bob knows 2 of 9 files: under a quarter, so not an owner of the whole repository.
+    for i in 0..7 {
+        r.write(&format!("core/f{i}.go"), &code(2, "a"));
+    }
+    r.commit(ADA, "core");
+    for i in 0..2 {
+        r.write(&format!("ui/b{i}.go"), &code(2, "b"));
+    }
+    r.commit("Bob Stone <123+bobstone@users.noreply.github.com>", "ui");
+    let (ok, out, err) = r.run(&["codeowners"]);
+    assert!(ok, "{err}");
+    let rules: Vec<&str> = out.lines().filter(|l| !l.starts_with('#') && !l.is_empty()).collect();
+    assert_eq!(rules.len(), 2, "{out}");
+    assert!(rules[0].starts_with('*') && rules[0].ends_with("ada@example.com"), "{out}");
+    assert!(rules[1].starts_with("/ui/") && rules[1].ends_with("@bobstone"), "{out}");
+}
+
+#[test]
+fn hotspots_by_bug_fixes() {
+    let mut r = Repo::new();
+    r.write("calm.c", &code(4, "a"));
+    r.write("buggy.c", &code(4, "b"));
+    r.commit(ADA, "start");
+    for i in 0..5 {
+        r.write("calm.c", &code(5 + i, "feature"));
+        r.commit(ADA, "add a feature");
+    }
+    r.write("buggy.c", &code(5, "b"));
+    r.commit(ADA, "fix crash on empty input");
+    let v = r.json(&["hotspots"]);
+    assert_eq!(hot_paths(&v)[0], "calm.c");
+    let v = r.json(&["hotspots", "--by", "fixes"]);
+    assert_eq!(hot_paths(&v), vec!["buggy.c"]);
+    assert_eq!(hot(&v, "buggy.c")["fixes"], 1);
+}
+
+#[test]
+fn backtest_reports() {
+    let r = grammar_repo();
+    let (ok, out, err) = r.run(&["review", "--backtest"]);
+    assert!(ok, "{err}");
+    assert!(out.contains("found the hidden file"), "{out}");
+}

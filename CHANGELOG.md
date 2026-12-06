@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.6.0
+
+gmap now brings what it knows to the moment you act on it.
+
+New:
+
+- `gmap review`: checks a branch, a range or `--staged` changes before they
+  land. Lists files that usually change with the ones you touched but
+  weren't, who should review it, and the touched files worth a second look,
+  and counts seven risk signals against the repository's own history.
+  `--markdown` for pull request comments, `--json` for anything else.
+- `gmap review --backtest`: measures how well those suggestions would have
+  worked on your repository's own history.
+- A GitHub Action (`uses: pimarawan/gmap@v0.6.0`) that posts the review on
+  every pull request and keeps one comment up to date.
+- Bug-fix commits are recognized by their messages. `hotspots --by fixes`
+  ranks by them; the TUI shows them and `f` switches the ranking.
+- `gmap codeowners` writes a CODEOWNERS file from degree of authorship.
+
+Fixed:
+
+- An error while reading a commit now names the commit.
+
 ## 0.5.0
 
 Rewritten from scratch. gmap now answers three questions: which files need

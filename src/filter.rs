@@ -152,6 +152,50 @@ pub fn is_code(path: &str) -> bool {
     }
 }
 
+/// Whether a commit summary says it fixes something, by keywords in the manner
+/// of Mockus and Votta, "Identifying reasons for software changes using
+/// historic databases" (ICSM 2000). Whole words only, so "debug" and "prefix"
+/// don't count, and "fixes #12" or "closes #12" do.
+pub fn is_fix(summary: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "fix",
+        "fixes",
+        "fixed",
+        "fixing",
+        "fixup",
+        "bug",
+        "bugs",
+        "bugfix",
+        "hotfix",
+        "crash",
+        "crashes",
+        "crashed",
+        "regression",
+        "regressions",
+        "broken",
+        "defect",
+        "fault",
+        "segfault",
+        "panic",
+        "panics",
+        "leak",
+        "leaks",
+    ];
+    let lower = summary.to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    if words.iter().any(|w| WORDS.contains(w)) {
+        return true;
+    }
+    // "closes #12", "resolves #12": an issue reference after a closing keyword.
+    ["close", "closes", "closed", "resolve", "resolves", "resolved"].iter().any(|k| {
+        lower.match_indices(k).any(|(i, _)| {
+            let before = lower[..i].chars().next_back().is_none_or(|c| !c.is_alphanumeric());
+            let rest = lower[i + k.len()..].trim_start();
+            before && rest.starts_with('#') && rest[1..].starts_with(|c: char| c.is_ascii_digit())
+        })
+    })
+}
+
 /// Commit authors that are programs. They inflate change counts and own no knowledge.
 pub fn is_bot(name: &str, email: &str) -> bool {
     let n = name.to_ascii_lowercase();
@@ -238,6 +282,29 @@ mod tests {
         assert!(!is_code(".github/workflows/ci.yml"));
         assert!(!is_code("LICENSE"));
         assert!(!is_code(".rs"));
+    }
+
+    #[test]
+    fn fixes() {
+        for s in [
+            "Fix off-by-one in parser",
+            "fix(io): handle EOF",
+            "Crash when the file is empty",
+            "closes #12",
+            "Bump deps (resolves #7)",
+            "hotfix",
+        ] {
+            assert!(is_fix(s), "{s}");
+        }
+        for s in [
+            "Add debug logging",
+            "Use a common prefix",
+            "Refactor the suffix tree",
+            "Close the socket on drop",
+            "Add fixture",
+        ] {
+            assert!(!is_fix(s), "{s}");
+        }
     }
 
     #[test]

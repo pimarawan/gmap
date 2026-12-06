@@ -189,6 +189,15 @@ pub fn thousands(n: u64) -> String {
     out
 }
 
+/// "+1.2k", "-56", and a bare "0" rather than "-0".
+pub fn delta(sign: char, n: u64) -> String {
+    if n == 0 {
+        "0".into()
+    } else {
+        format!("{sign}{}", short(n))
+    }
+}
+
 /// 1.2k, 34k, 5.6M
 pub fn short(n: u64) -> String {
     match n {
