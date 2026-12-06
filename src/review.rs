@@ -243,6 +243,8 @@ pub fn review(h: &History, a: &Analysis, cp: &Coupling, change: &Change, filter:
     struct Touched<'a> {
         path: &'a str,
         file: Option<usize>,
+        /// The change deletes it, so there is nothing left to look at twice.
+        removed: bool,
     }
     let mut touched = Vec::new();
     let (mut added, mut deleted) = (0u64, 0u64);
@@ -253,7 +255,7 @@ pub fn review(h: &History, a: &Analysis, cp: &Coupling, change: &Change, filter:
             _ => Some(rc.path.as_str()),
         };
         let file = before.and_then(|p| h.path_id(p)).and_then(|p| a.file_index(p));
-        touched.push(Touched { path: &rc.path, file });
+        touched.push(Touched { path: &rc.path, file, removed: rc.kind == Kind::Delete });
         added += rc.added as u64;
         deleted += rc.deleted as u64;
     }
@@ -339,7 +341,7 @@ pub fn review(h: &History, a: &Analysis, cp: &Coupling, change: &Change, filter:
     let rank_of: HashMap<usize, usize> = ranked[..top].iter().enumerate().map(|(k, &i)| (i, k + 1)).collect();
     let mut notes: Vec<(f64, Note)> = Vec::new();
     let (mut hot, mut fixed, mut orphaned) = (false, false, false);
-    for t in &touched {
+    for t in touched.iter().filter(|t| !t.removed) {
         let Some(i) = t.file else { continue };
         let f = &a.files[i];
         let mut said = Vec::new();
@@ -546,6 +548,18 @@ pub fn backtest_with(h: &History, filter: &PathFilter, s: &Settings, split: f64,
 }
 
 pub fn backtest_text(b: &Backtest, out: &mut impl Write) -> io::Result<()> {
+    // Percentages over a handful of commits would look like a verdict and mean nothing.
+    if b.tested < 20 {
+        return writeln!(
+            out,
+            "Not enough history to measure this: {} {} to learn from, then {} focused {} to test on.\n\
+             It needs a few hundred commits.",
+            paint::thousands(b.trained_on as u64),
+            if b.trained_on == 1 { "commit" } else { "commits" },
+            b.tested,
+            if b.tested == 1 { "commit" } else { "commits" },
+        );
+    }
     let pct = |x: usize, of: usize| if of == 0 { 0.0 } else { 100.0 * x as f64 / of as f64 };
     writeln!(out, "Learned from {} commits up to {}.", paint::thousands(b.trained_on as u64), time::date(b.cutoff))?;
     writeln!(
@@ -585,7 +599,9 @@ fn files_word(n: usize) -> &'static str {
 }
 
 fn summary(r: &Review) -> String {
-    let size = if r.size_rank >= 0.5 {
+    let size = if r.size_rank >= 0.995 {
+        "Larger than any past commit.".to_string()
+    } else if r.size_rank >= 0.5 {
         format!("Larger than {:.0}% of past commits.", r.size_rank * 100.0)
     } else {
         "Smaller than most past commits.".to_string()

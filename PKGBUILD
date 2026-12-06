@@ -1,5 +1,5 @@
 pkgname=gmap
-pkgver=0.6.0
+pkgver=0.6.1
 pkgrel=1
 pkgdesc="Find the risky parts of a git repository: hotspots, hidden coupling and the truck factor"
 arch=('x86_64' 'aarch64')

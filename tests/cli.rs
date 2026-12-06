@@ -626,5 +626,25 @@ fn backtest_reports() {
     let r = grammar_repo();
     let (ok, out, err) = r.run(&["review", "--backtest"]);
     assert!(ok, "{err}");
-    assert!(out.contains("found the hidden file"), "{out}");
+    assert!(out.contains("Not enough history to measure this"), "{out}");
+}
+
+#[test]
+fn review_does_not_flag_files_it_deletes() {
+    let mut r = Repo::new();
+    r.write("old.c", &code(6, "0"));
+    r.write("keep.c", &code(3, "0"));
+    r.commit(BOB, "start");
+    for i in 1..=6 {
+        r.write("old.c", &code(6 + i, "x"));
+        r.commit(BOB, "fix crash in old");
+    }
+    r.git(&["checkout", "-q", "-b", "cleanup"]);
+    r.git(&["rm", "-q", "old.c"]);
+    r.write("keep.c", &code(4, "y"));
+    r.commit(ADA, "remove old.c");
+    let v = r.json(&["review"]);
+    let notes: Vec<&str> = v["notes"].as_array().unwrap().iter().map(|n| n["path"].as_str().unwrap()).collect();
+    assert!(!notes.contains(&"old.c"), "{v}");
+    assert!(!v["signals"].as_array().unwrap().contains(&Value::from("bug-prone")), "{v}");
 }

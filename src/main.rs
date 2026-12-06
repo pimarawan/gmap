@@ -79,7 +79,7 @@ enum Command {
         #[arg(long, value_enum, default_value_t)]
         by: analysis::Rank,
     },
-    /// Check a change before it lands: what it probably forgot, who should review it, how risky it is
+    /// Check a change before it lands: what usually changes with it, who should review it, how risky it is
     ///
     /// With no argument, reviews the commits on this branch since it left the
     /// default branch. BASE reviews BASE..HEAD; A..B reviews that range.

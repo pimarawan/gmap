@@ -1,6 +1,6 @@
 pkgbase = gmap
 	pkgdesc = Find the risky parts of a git repository: hotspots, hidden coupling and the truck factor
-	pkgver = 0.6.0
+	pkgver = 0.6.1
 	pkgrel = 1
 	url = https://github.com/pimarawan/gmap
 	arch = x86_64
@@ -8,7 +8,7 @@ pkgbase = gmap
 	license = MIT
 	makedepends = rust
 	makedepends = cargo
-	source = gmap-0.6.0.tar.gz::https://github.com/pimarawan/gmap/archive/refs/tags/v0.6.0.tar.gz
+	source = gmap-0.6.1.tar.gz::https://github.com/pimarawan/gmap/archive/refs/tags/v0.6.1.tar.gz
 	sha256sums = SKIP
 
 pkgname = gmap

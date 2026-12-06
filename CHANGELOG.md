@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.1
+
+Fixed, from running `gmap review` on gmap itself:
+
+- "Worth a second look" no longer lists files the change deletes, and they
+  no longer count toward the hotspot, bug-prone and orphaned signals.
+- A change bigger than every earlier commit says "Larger than any past
+  commit" instead of "Larger than 100% of past commits".
+- `review --backtest` on a young repository says there is not enough history
+  to measure, instead of printing a table of 0.0%.
+- `review --help` says "what usually changes with it", matching the output.
+
 ## 0.6.0
 
 gmap now brings what it knows to the moment you act on it.
